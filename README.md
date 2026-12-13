@@ -24,7 +24,7 @@ That's why there's a **Copy reference** button beside each matching passage. In 
 
 ## Quick start
 
-You need **Python 3.9+** and a browser. Clone the repository, then open the launcher for your desktop.
+You need **Python 3.9+**. Clone the repository, then open the browser interface or [read a session in the terminal](#read-a-session-in-the-terminal).
 
 ```sh
 git clone https://github.com/narmi924/cc-reader.git
@@ -56,6 +56,20 @@ I haven't tried the full workflow with real Claude Code sessions on macOS or Lin
 - **Remember a few words?** Search across projects or within one project. A message matches when it contains all of the words, in any order. Results show the original words from you, Claude and subagents. Select a snippet to jump to it.
 - **Need the reasoning around it?** Read the surrounding turns. Expand **Activity** for recorded thinking, tool inputs and results, or choose a subagent from the conversation menu.
 - **Handing it to another agent?** **Copy ID** gives a local agent the session ID. **Copy reference** adds the transcript path, line number, speaker and the message itself, so an agent with file access can go straight to it.
+
+## Read a session in the terminal
+
+Copy a session ID from the reader or search for a phrase. Run these commands from the checkout, using `py -3` in place of `python3` on Windows.
+
+```sh
+python3 reader.py --search "Parakeet"
+python3 reader.py --read SESSION_ID
+python3 reader.py --read SESSION_ID --at LINE
+```
+
+Each hit starts with an ID and `--at LINE`. Paste both after `--read` to see the matching turn and its neighbors. The line number starts at 1 in the original JSONL file. A subagent hit uses its own `agent-…` ID.
+
+`--read` prints Markdown without opening a browser. Add `--tools` when you need the recorded tool inputs and results. These can include private file contents.
 
 ## How it works
 

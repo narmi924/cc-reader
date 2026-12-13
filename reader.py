@@ -1,4 +1,4 @@
-"""Read Claude Code's local project transcripts through a loopback web server."""
+"""Read local Claude Code sessions in a browser or terminal."""
 
 import argparse
 import hashlib
@@ -430,6 +430,107 @@ def search_messages(term, project="", file=""):
     return matches
 
 
+def session_path(session_id):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", session_id):
+        raise ValueError("Expected a session ID / 请输入会话 ID")
+    folder = "*/*/subagents/**" if session_id.startswith("agent-") else "*"
+    paths = [p for p in ROOT.glob(f"{folder}/{session_id}.jsonl") if p.is_file() and p.resolve().is_relative_to(ROOT)]
+    if not paths:
+        raise ValueError(f"Session not found / 找不到会话 {session_id}")
+    if len(paths) > 1:
+        raise ValueError(f"Multiple transcripts have this ID / 多个文件使用同一 ID {session_id}")
+    return transcript_path(paths[0])
+
+
+def print_search(term):
+    prepare_cache(SEARCH_DB)
+    init_search()
+    for hit in search_messages(term):
+        agent = hit["file"] != hit["parent"]
+        if hit["role"] == "user":
+            speaker = "Claude" if agent else "User"
+        else:
+            speaker = "Subagent" if agent else "Claude"
+        excerpt = " ".join((hit["before"] + hit["match"] + hit["after"]).split())
+        print(f'{Path(hit["file"]).stem} --at {hit["line"]}  {speaker}  {excerpt}')
+
+
+def print_tool(path, event):
+    block = detail(path, event["at"], event["index"])
+    print(f'\n### {event["label"]} · #{event["line"]}\n')
+    if event["kind"] == "tool_result":
+        content = block.get("content", "")
+        for part in content if isinstance(content, list) else [content]:
+            if isinstance(part, dict):
+                print(part.get("text") or f'[{part.get("type", "data")}]')
+            else:
+                print(part)
+    else:
+        print(json.dumps(block.get("input"), ensure_ascii=False, indent=2))
+
+
+def print_conversation(session_id, at, tools):
+    path = session_path(session_id)
+    agent = path.parent.parent != ROOT
+    header = session_header(path, path.stat().st_size, path.stat().st_mtime_ns)
+    # Use the same message blocks and generated-text exclusions as search.
+    # Keep tool bodies on disk until we know which turns to print.
+    events = []
+    turn = 0
+    selected = None
+    with path.open("rb") as stream:
+        for line, raw in enumerate(stream, 1):
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            stamp = row.get("timestamp", "")
+            parts = []
+            for _, role, text in search_blocks(row):
+                if role == "user":
+                    text = generated_text.sub("", text)
+                if text.strip():
+                    parts.append(text.rstrip("\r\n"))
+            if parts:
+                body = "\n\n".join(parts)
+                if body in ("[Request interrupted by user]", "[Request interrupted by user for tool use]"):
+                    speaker = "Interrupted"
+                elif role == "user":
+                    turn += 1
+                    speaker = "Claude" if agent else "User"
+                else:
+                    speaker = "Subagent" if agent else "Claude"
+                    if row["message"].get("stop_reason") in ("tool_use", "pause_turn"):
+                        speaker += " (progress)"
+                events.append((turn, line, stamp, speaker, body))
+            if tools and row.get("type") in ("user", "assistant") and not context_message(row):
+                for index, block in enumerate(blocks(row)):
+                    if not isinstance(block, dict) or block.get("type") not in ("tool_use", "server_tool_use", "tool_result"):
+                        continue
+                    label = block.get("name") or ("Error output" if block.get("is_error") else "Tool result")
+                    event = dict(at=stream.tell()-len(raw), index=index, kind=block["type"], label=label, line=line)
+                    events.append((turn, line, stamp, None, event))
+            if line == at:
+                selected = turn
+    if at is not None and selected is None:
+        raise ValueError(f"Line not found / 找不到记录行 {at}")
+    print(f'# {header["title"]}\n\nClaude Code {session_id}  \n{header["cwd"]}\n')
+    if agent:
+        print(f"Parent session {path.relative_to(ROOT).parts[1]}\n")
+    for child in subagents(path):
+        child_id = Path(child["id"]).stem
+        if child_id.startswith("agent-"):
+            print(f'- Subagent {child["name"]}  {child_id}')
+    for turn, line, stamp, speaker, body in events:
+        if selected is not None and abs(turn - selected) > 1:
+            continue
+        if speaker is None:
+            print_tool(path, body)
+        else:
+            mark = " (match)" if line == at else ""
+            print(f"\n## {speaker} · {stamp} · #{line}{mark}\n\n{body}\n")
+
+
 class ReaderServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
 
@@ -572,7 +673,28 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help="print the URL without opening a browser")
     parser.add_argument("--port", type=int, default=PORT, help="choose a local port (default 48763)")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--read", metavar="ID", help="print a session or subagent transcript as Markdown")
+    actions.add_argument("--search", metavar="WORDS", help="find messages across local projects")
+    parser.add_argument("--at", type=int, metavar="LINE", help="show the turn at a JSONL line and its neighbors")
+    parser.add_argument("--tools", action="store_true", help="include tool calls and results")
     args = parser.parse_args()
+    if (args.at is not None or args.tools) and not args.read:
+        parser.error("--at and --tools require --read")
+    if args.read is not None or args.search is not None:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        try:
+            if args.read is not None:
+                print_conversation(args.read, args.at, args.tools)
+            else:
+                print_search(args.search)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            sys.stdout = None
+        except (OSError, ValueError, sqlite3.Error) as error:
+            sys.exit(str(error))
+        sys.exit()
     PORT = args.port
     if not 1 <= PORT <= 65535:
         parser.error("port must be between 1 and 65535")
